@@ -1,0 +1,10 @@
+target/
+node_modules/
+build/
+dist/
+.idea/
+.vscode/
+*.class
+*.jar
+.env*
+Thumbs.db

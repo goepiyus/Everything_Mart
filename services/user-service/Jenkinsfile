@@ -1,0 +1,326 @@
+```groovy
+pipeline {
+    agent any
+    
+    tools {
+        maven 'Maven-3.9'
+        jdk 'JDK-17'
+    }
+    
+    environment {
+        DOCKER_REGISTRY = 'docker.io'
+        DOCKER_IMAGE = 'everythingmart/user-service'
+        SONAR_HOST = 'http://localhost:9000'
+    }
+    
+    stages {
+        stage('Checkout') {
+            steps {
+                git branch: 'main',
+                    url: 'https://github.com/yourusername/everythingmart.git'
+            }
+        }
+        
+        stage('Build') {
+            steps {
+                dir('services/user-service') {
+                    sh 'mvn clean compile'
+                }
+            }
+        }
+        
+        stage('Unit Tests') {
+            steps {
+                dir('services/user-service') {
+                    sh 'mvn test'
+                }
+            }
+            post {
+                always {
+                    junit '**/target/surefire-reports/*.xml'
+                    jacoco execPattern: '**/target/jacoco.exec'
+                }
+            }
+        }
+        
+        stage('Static Analysis - Checkstyle') {
+            steps {
+                dir('services/user-service') {
+                    sh 'mvn checkstyle:check'
+                }
+            }
+        }
+        
+        stage('SonarQube Analysis') {
+            steps {
+                dir('services/user-service') {
+                    withSonarQubeEnv('SonarQube') {
+                        sh 'mvn sonar:sonar'
+                    }
+                }
+            }
+        }
+        
+        stage('Quality Gate') {
+            steps {
+                timeout(time: 5, unit: 'MINUTES') {
+                    waitForQualityGate abortPipeline: true
+                }
+            }
+        }
+        
+        stage('Package') {
+            steps {
+                dir('services/user-service') {
+                    sh 'mvn package -DskipTests'
+                }
+            }
+        }
+        
+        stage('Build Docker Image') {
+            steps {
+                dir('services/user-service') {
+                    script {
+                        docker.build("${DOCKER_IMAGE}:${BUILD_NUMBER}")
+                        docker.build("${DOCKER_IMAGE}:latest")
+                    }
+                }
+            }
+        }
+        
+        stage('Push to Registry') {
+            steps {
+                script {
+                    docker.withRegistry("https://${DOCKER_REGISTRY}", 'docker-credentials') {
+                        docker.image("${DOCKER_IMAGE}:${BUILD_NUMBER}").push()
+                        docker.image("${DOCKER_IMAGE}:latest").push()
+                    }
+                }
+            }
+        }
+        
+        stage('Deploy to Artifactory') {
+            steps {
+                dir('services/user-service') {
+                    rtUpload (
+                        serverId: 'artifactory-server',
+                        spec: '''{
+                            "files": [{
+                                "pattern": "target/*.jar",
+                                "target": "libs-release-local/com/everythingmart/user-service/${BUILD_NUMBER}/"
+                            }]
+                        }'''
+                    )
+                }
+            }
+        }
+        
+        stage('Deploy to Kubernetes') {
+            steps {
+                script {
+                    sh """
+                        kubectl set image deployment/user-service \
+                        user-service=${DOCKER_IMAGE}:${BUILD_NUMBER} \
+                        -n everythingmart
+                        
+                        kubectl rollout status deployment/user-service -n everythingmart
+                    """
+                }
+            }
+        }
+        
+        stage('Create Git Tag') {
+            steps {
+                script {
+                    sh """
+                        git tag -a v${BUILD_NUMBER} -m "Release version ${BUILD_NUMBER}"
+                        git push origin v${BUILD_NUMBER}
+                    """
+                }
+            }
+        }
+        
+        stage('Generate Release Notes') {
+            steps {
+                script {
+                    sh """
+                        echo "Release v${BUILD_NUMBER}" > release-notes.txt
+                        echo "Build Date: \$(date)" >> release-notes.txt
+                        echo "Docker Image: ${DOCKER_IMAGE}:${BUILD_NUMBER}" >> release-notes.txt
+                        git log --oneline -5 >> release-notes.txt
+                    """
+                    archiveArtifacts artifacts: 'release-notes.txt'
+                }
+            }
+        }
+    }
+    
+    post {
+        success {
+            echo 'Pipeline completed successfully!'
+        }
+        failure {
+            echo 'Pipeline failed!'
+        }
+        always {
+            cleanWs()
+        }
+    }
+}
+```
+
+---
+
+## 8. GitHub Actions Workflow
+
+**File**: `.github/workflows/user-service-ci.yml`
+
+```yaml
+name: User Service CI/CD
+
+on:
+  push:
+    branches: [ main, develop ]
+    paths:
+      - 'services/user-service/**'
+  pull_request:
+    branches: [ main ]
+    paths:
+      - 'services/user-service/**'
+
+jobs:
+  build-and-test:
+    runs-on: ubuntu-latest
+    
+    steps:
+    - name: Checkout code
+      uses: actions/checkout@v3
+    
+    - name: Set up JDK 17
+      uses: actions/setup-java@v3
+      with:
+        java-version: '17'
+        distribution: 'temurin'
+        cache: maven
+    
+    - name: Build with Maven
+      working-directory: ./services/user-service
+      run: mvn clean compile
+    
+    - name: Run Unit Tests
+      working-directory: ./services/user-service
+      run: mvn test
+    
+    - name: Generate JaCoCo Report
+      working-directory: ./services/user-service
+      run: mvn jacoco:report
+    
+    - name: Upload Coverage to Codecov
+      uses: codecov/codecov-action@v3
+      with:
+        files: ./services/user-service/target/site/jacoco/jacoco.xml
+    
+    - name: Run Checkstyle
+      working-directory: ./services/user-service
+      run: mvn checkstyle:check
+    
+    - name: SonarQube Scan
+      working-directory: ./services/user-service
+      env:
+        SONAR_TOKEN: ${{ secrets.SONAR_TOKEN }}
+      run: |
+        mvn sonar:sonar \
+          -Dsonar.projectKey=everythingmart-user-service \
+          -Dsonar.host.url=${{ secrets.SONAR_HOST_URL }} \
+          -Dsonar.login=${{ secrets.SONAR_TOKEN }}
+    
+    - name: Package Application
+      working-directory: ./services/user-service
+      run: mvn package -DskipTests
+    
+    - name: Set up Docker Buildx
+      uses: docker/setup-buildx-action@v2
+    
+    - name: Login to Docker Hub
+      uses: docker/login-action@v2
+      with:
+        username: ${{ secrets.DOCKER_USERNAME }}
+        password: ${{ secrets.DOCKER_PASSWORD }}
+    
+    - name: Extract version
+      id: version
+      run: echo "VERSION=$(date +%Y%m%d)-${{ github.run_number }}" >> $GITHUB_OUTPUT
+    
+    - name: Build and Push Docker Image
+      uses: docker/build-push-action@v4
+      with:
+        context: ./services/user-service
+        push: true
+        tags: |
+          ${{ secrets.DOCKER_USERNAME }}/user-service:${{ steps.version.outputs.VERSION }}
+          ${{ secrets.DOCKER_USERNAME }}/user-service:latest
+        cache-from: type=gha
+        cache-to: type=gha,mode=max
+    
+    - name: Upload JAR to Artifactory
+      env:
+        ARTIFACTORY_URL: ${{ secrets.ARTIFACTORY_URL }}
+        ARTIFACTORY_USER: ${{ secrets.ARTIFACTORY_USER }}
+        ARTIFACTORY_PASSWORD: ${{ secrets.ARTIFACTORY_PASSWORD }}
+      run: |
+        curl -u $ARTIFACTORY_USER:$ARTIFACTORY_PASSWORD \
+             -T ./services/user-service/target/user-service-1.0.0.jar \
+             "$ARTIFACTORY_URL/libs-release-local/com/everythingmart/user-service/${{ steps.version.outputs.VERSION }}/user-service-1.0.0.jar"
+  
+  deploy:
+    needs: build-and-test
+    runs-on: ubuntu-latest
+    if: github.ref == 'refs/heads/main'
+    
+    steps:
+    - name: Checkout code
+      uses: actions/checkout@v3
+    
+    - name: Set up kubectl
+      uses: azure/setup-kubectl@v3
+    
+    - name: Configure kubectl
+      run: |
+        echo "${{ secrets.KUBECONFIG }}" | base64 -d > kubeconfig
+        export KUBECONFIG=kubeconfig
+    
+    - name: Deploy to Kubernetes
+      run: |
+        kubectl set image deployment/user-service \
+          user-service=${{ secrets.DOCKER_USERNAME }}/user-service:${{ steps.version.outputs.VERSION }} \
+          -n everythingmart
+        
+        kubectl rollout status deployment/user-service -n everythingmart
+    
+    - name: Create Git Tag
+      if: success()
+      run: |
+        git config user.name "GitHub Actions"
+        git config user.email "actions@github.com"
+        git tag -a v${{ steps.version.outputs.VERSION }} -m "Release version ${{ steps.version.outputs.VERSION }}"
+        git push origin v${{ steps.version.outputs.VERSION }}
+    
+    - name: Generate Release Notes
+      if: success()
+      run: |
+        echo "# Release v${{ steps.version.outputs.VERSION }}" > RELEASE_NOTES.md
+        echo "" >> RELEASE_NOTES.md
+        echo "## Changes" >> RELEASE_NOTES.md
+        git log --oneline -10 >> RELEASE_NOTES.md
+    
+    - name: Create GitHub Release
+      uses: actions/create-release@v1
+      env:
+        GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+      with:
+        tag_name: v${{ steps.version.outputs.VERSION }}
+        release_name: Release v${{ steps.version.outputs.VERSION }}
+        body_path: RELEASE_NOTES.md
+        draft: false
+        prerelease: false
+```
